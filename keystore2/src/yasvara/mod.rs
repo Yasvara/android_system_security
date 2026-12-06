@@ -33,7 +33,8 @@ use yasvara_integrity_core::digest::parse_boot_digest;
 use yasvara_integrity_core::patch_override::resolve_patch_override_for_packages;
 use yasvara_integrity_core::policy::PolicySnapshot;
 use yasvara_integrity_core::version::{
-    parse_long_patch, parse_os_patchlevel, parse_version_number, resolve_os_version_with_staged,
+    fingerprint_release, parse_long_patch, parse_os_patchlevel, parse_version_number,
+    resolve_os_version_with_staged,
 };
 
 /// Caller-supplied explicit attestation key state for `RequestPolicy::for_request`.
@@ -471,12 +472,20 @@ impl PatchInputs {
             let long_pl = active_patch.as_deref().and_then(parse_long_patch);
             (os_ver, os_pl, long_pl)
         } else {
-            let os_ver = host_release.as_deref().and_then(parse_version_number);
-            let os_pl = app_patch_override
-                .as_deref()
-                .or(host_patch.as_deref())
-                .and_then(parse_os_patchlevel);
-            let long_pl = app_patch_override.as_deref().and_then(parse_long_patch);
+            let os_ver = if is_collector {
+                system_properties::read("ro.build.fingerprint")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    .and_then(fingerprint_release)
+                    .and_then(parse_version_number)
+                    .or_else(|| host_release.as_deref().and_then(parse_version_number))
+            } else {
+                host_release.as_deref().and_then(parse_version_number)
+            };
+            let active_patch = app_patch_override.as_deref().or(host_patch.as_deref());
+            let os_pl = active_patch.and_then(parse_os_patchlevel);
+            let long_pl = active_patch.and_then(parse_long_patch);
             (os_ver, os_pl, long_pl)
         };
 
