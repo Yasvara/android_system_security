@@ -8,12 +8,19 @@
 //! All pure DER/AAID/digest/version/patch-override logic lives in `yasvara_integrity_core`,
 //! and all BoringSSL X.509/keybox/re-signing logic lives in `yasvara_integrity_attest`.
 
+mod sw_op;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use android_hardware_security_keymint::aidl::android::hardware::security::keymint::{
-    Certificate::Certificate as KeyMintCert, EcCurve::EcCurve,
+    Algorithm::Algorithm, Certificate::Certificate as KeyMintCert, EcCurve::EcCurve,
     KeyCharacteristics::KeyCharacteristics, KeyCreationResult::KeyCreationResult,
-    KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue, KeyPurpose::KeyPurpose,
-    Tag::Tag,
+    KeyOrigin::KeyOrigin, KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue, KeyPurpose::KeyPurpose,
+    SecurityLevel::SecurityLevel, Tag::Tag,
 };
+
+pub use sw_op::begin_software_operation;
+pub use yasvara_integrity_attest::sw_tee::is_software_key_blob;
 use std::sync::{Arc, OnceLock};
 
 use log::{info, warn};
@@ -21,6 +28,9 @@ use rustutils::android::system_properties;
 
 use yasvara_integrity_attest::keybox::{self, KeyboxEntry, SigningKey};
 use yasvara_integrity_attest::patcher;
+use yasvara_integrity_attest::sw_tee::{
+    self, SwKeyAlgorithm, SwKeySpec,
+};
 use yasvara_integrity_attest::policy as attest_policy;
 use yasvara_integrity_core::contract::{
     ATTEST_DIR, BASE_ATTEST_TARGETS, PATCH_OVERRIDE_FILENAME, PROP_BOOT_DIGEST,
@@ -437,6 +447,115 @@ pub fn maybe_patch_generated_key(
             warn!("Yasvara: failed to patch attestation chain; preserving hardware chain");
             PatchedCreation { result: creation_result, sw_attest_key: None }
         }
+    }
+}
+
+/// Broken-TEE software fallback: invoked ONLY when hardware `IKeyMintDevice::generateKey`
+/// fails for a targeted attestation request. Generates a software keypair + valid X.509
+/// attestation chain and returns a `YVSWKEY1`-prefixed blob stored in Keystore2's SQLite DB.
+pub fn maybe_generate_software_key(
+    params: &[KeyParameter],
+    caller_uid: u32,
+    security_level: SecurityLevel,
+    policy: &RequestPolicy,
+) -> Option<PatchedCreation> {
+    let context = policy.patch.as_ref()?;
+    let algorithm = resolve_sw_algorithm(params)?;
+    let mut purposes = Vec::new();
+    let mut digests = Vec::new();
+    let mut paddings = Vec::new();
+    let mut challenge: Option<&[u8]> = None;
+    let mut aaid: Option<&[u8]> = None;
+    let mut is_attest_key = false;
+    for kp in params {
+        match (&kp.tag, &kp.value) {
+            (&Tag::PURPOSE, KeyParameterValue::KeyPurpose(p)) => {
+                if *p == KeyPurpose::ATTEST_KEY {
+                    is_attest_key = true;
+                }
+                purposes.push(p.0 as u32);
+            }
+            (&Tag::DIGEST, KeyParameterValue::Digest(d)) => digests.push(d.0 as u32),
+            (&Tag::PADDING, KeyParameterValue::PaddingMode(m)) => paddings.push(m.0 as u32),
+            (&Tag::ATTESTATION_CHALLENGE, KeyParameterValue::Blob(b)) if !b.is_empty() => {
+                challenge = Some(b.as_slice());
+            }
+            (&Tag::ATTESTATION_APPLICATION_ID, KeyParameterValue::Blob(b)) => {
+                aaid = Some(b.as_slice());
+            }
+            _ => {}
+        }
+    }
+    let creation_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sec_level_byte = match security_level {
+        SecurityLevel::STRONGBOX => 2u8,
+        _ => 1u8,
+    };
+    let spec = SwKeySpec {
+        algorithm,
+        purposes: &purposes,
+        digests: &digests,
+        paddings: &paddings,
+        challenge,
+        aaid,
+        creation_ms,
+        security_level: sec_level_byte,
+        is_attest_key,
+    };
+    let inputs = PatchInputs::from_request(params, context, policy.snapshot.as_deref());
+    let patch_config = inputs.as_config(&context.canonical_boot_digest);
+    let managed = context
+        .managed_issuer
+        .as_ref()
+        .map(|(cert, signer)| (cert.as_slice(), signer));
+    let generated =
+        sw_tee::generate_software_attested_key(&spec, &context.keybox, managed, &patch_config)?;
+
+    warn!(
+        "Yasvara: hardware TEE generateKey failed (uid={}); serving software-backed key",
+        caller_uid
+    );
+    let mut authorizations = params.to_vec();
+    if !authorizations.iter().any(|kp| kp.tag == Tag::ORIGIN) {
+        authorizations.push(KeyParameter {
+            tag: Tag::ORIGIN,
+            value: KeyParameterValue::Origin(KeyOrigin::GENERATED),
+        });
+    }
+    let result = KeyCreationResult {
+        keyBlob: generated.key_blob,
+        keyCharacteristics: vec![KeyCharacteristics {
+            securityLevel: security_level,
+            authorizations,
+        }],
+        certificateChain: generated
+            .cert_chain
+            .into_iter()
+            .map(|cert| KeyMintCert { encodedCertificate: cert })
+            .collect(),
+    };
+    Some(PatchedCreation { result, sw_attest_key: generated.sw_attest_key })
+}
+
+fn resolve_sw_algorithm(params: &[KeyParameter]) -> Option<SwKeyAlgorithm> {
+    let alg = params.iter().find_map(|kp| match (&kp.tag, &kp.value) {
+        (&Tag::ALGORITHM, KeyParameterValue::Algorithm(a)) => Some(*a),
+        _ => None,
+    })?;
+    let (rsa_bits, ec_is_p384) = extract_key_hints(params, &[]);
+    match alg {
+        Algorithm::EC => {
+            if ec_is_p384 == Some(true) {
+                Some(SwKeyAlgorithm::EcP384)
+            } else {
+                Some(SwKeyAlgorithm::EcP256)
+            }
+        }
+        Algorithm::RSA => Some(SwKeyAlgorithm::Rsa(rsa_bits.unwrap_or(2048))),
+        _ => None,
     }
 }
 

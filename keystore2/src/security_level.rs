@@ -349,8 +349,15 @@ impl KeystoreSecurityLevel {
             .unwrap_key_if_required(&blob_metadata, km_blob)
             .context(ks_err!("Failed to handle super encryption."))?;
 
-        let (begin_result, upgraded_blob) = self
-            .upgrade_keyblob_if_required_with(
+        let (begin_result, upgraded_blob) = if crate::yasvara::is_software_key_blob(&km_blob) {
+            (
+                crate::yasvara::begin_software_operation(purpose, &km_blob, operation_parameters)
+                    .map_err(Error::Km)
+                    .context(ks_err!("Failed to begin software operation."))?,
+                None,
+            )
+        } else {
+            self.upgrade_keyblob_if_required_with(
                 key_id_guard,
                 &km_blob,
                 blob_metadata.km_uuid().copied(),
@@ -387,7 +394,8 @@ impl KeystoreSecurityLevel {
                     }
                 },
             )
-            .context(ks_err!("Failed to begin operation."))?;
+            .context(ks_err!("Failed to begin operation."))?
+        };
 
         let operation_challenge =
             auth_info.finalize_create_authorization(Challenge(begin_result.challenge));
@@ -847,16 +855,27 @@ impl KeystoreSecurityLevel {
                  attestation key and params: {:?}.",
                 log_security_safe_params(&params)
             )),
-        }
-        .context(ks_err!())?;
+        };
 
-        // Yasvara: native Keystore2 leaf re-signing (RKP + software-backed ATTEST_KEY paths).
-        let patched = crate::yasvara::maybe_patch_generated_key(
-            &params,
-            creation_result,
-            caller_uid.0 as u32,
-            &attestation_policy,
-        );
+        // Yasvara: native Keystore2 leaf re-signing on healthy TEE, with zero-overhead
+        // software key generation fallback only when hardware KeyMint fails (broken TEE).
+        let patched = match creation_result {
+            Ok(creation_result) => crate::yasvara::maybe_patch_generated_key(
+                &params,
+                creation_result,
+                caller_uid.0 as u32,
+                &attestation_policy,
+            ),
+            Err(hw_err) => match crate::yasvara::maybe_generate_software_key(
+                &params,
+                caller_uid.0 as u32,
+                self.security_level,
+                &attestation_policy,
+            ) {
+                Some(sw_patched) => sw_patched,
+                None => return Err(hw_err).context(ks_err!()),
+            },
+        };
 
         let user = caller_uid.owning_user();
         self.store_new_key(
@@ -1228,6 +1247,10 @@ impl KeystoreSecurityLevel {
 
         check_key_permission(KeyPerm::Delete, key, &None)
             .context(ks_err!("delete_key: Checking delete permissions"))?;
+
+        if crate::yasvara::is_software_key_blob(key_blob) {
+            return Ok(());
+        }
 
         let km_dev = &self.keymint;
         {
