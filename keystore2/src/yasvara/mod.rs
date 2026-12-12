@@ -14,6 +14,8 @@ use android_hardware_security_keymint::aidl::android::hardware::security::keymin
     KeyParameter::KeyParameter, KeyParameterValue::KeyParameterValue, KeyPurpose::KeyPurpose,
     Tag::Tag,
 };
+use std::sync::{Arc, OnceLock};
+
 use log::{info, warn};
 use rustutils::android::system_properties;
 
@@ -52,15 +54,67 @@ pub enum ExplicitSigner<'a> {
     Unmanaged,
 }
 
+static CACHED_BOOT_DIGEST: OnceLock<Vec<u8>> = OnceLock::new();
+static CACHED_HOST_RELEASE: OnceLock<Option<String>> = OnceLock::new();
+static CACHED_HOST_PATCH: OnceLock<Option<String>> = OnceLock::new();
+static CACHED_HOST_FINGERPRINT: OnceLock<Option<String>> = OnceLock::new();
+
+fn cached_host_release() -> Option<&'static str> {
+    CACHED_HOST_RELEASE
+        .get_or_init(|| system_properties::read("ro.build.version.release").ok().flatten())
+        .as_deref()
+}
+
+fn cached_host_patch() -> Option<&'static str> {
+    CACHED_HOST_PATCH
+        .get_or_init(|| system_properties::read("ro.build.version.security_patch").ok().flatten())
+        .as_deref()
+}
+
+fn cached_host_fingerprint() -> Option<&'static str> {
+    CACHED_HOST_FINGERPRINT
+        .get_or_init(|| system_properties::read("ro.build.fingerprint").ok().flatten())
+        .as_deref()
+}
+
+fn cached_boot_digest(caller_uid: u32) -> Option<Vec<u8>> {
+    if let Some(digest) = CACHED_BOOT_DIGEST.get() {
+        return Some(digest.clone());
+    }
+    let canonical_value = match system_properties::read(PROP_BOOT_DIGEST) {
+        Ok(value) => value,
+        Err(e) => {
+            warn!(
+                "Yasvara: cannot read {} (uid={}): {}; preserving original request and hardware chain",
+                PROP_BOOT_DIGEST, caller_uid, e
+            );
+            return None;
+        }
+    };
+    match parse_boot_digest(canonical_value.as_deref()) {
+        Ok(digest) => {
+            let _ = CACHED_BOOT_DIGEST.set(digest.clone());
+            Some(digest)
+        }
+        Err(reason) => {
+            warn!(
+                "Yasvara: {}: {} (uid={}); preserving original request and hardware chain",
+                PROP_BOOT_DIGEST, reason, caller_uid
+            );
+            None
+        }
+    }
+}
+
 /// A single policy snapshot shared by request preparation and response handling.
 pub struct RequestPolicy {
-    snapshot: Option<PolicySnapshot>,
+    snapshot: Option<Arc<PolicySnapshot>>,
     patch: Option<AttestationContext>,
 }
 
 struct AttestationContext {
     canonical_boot_digest: Vec<u8>,
-    keybox: KeyboxEntry,
+    keybox: Arc<KeyboxEntry>,
     managed_issuer: Option<(Vec<u8>, SigningKey)>,
 }
 
@@ -80,6 +134,11 @@ impl RequestPolicy {
         caller_uid: u32,
         explicit_signer: ExplicitSigner<'_>,
     ) -> Self {
+        let has_challenge = has_attestation_challenge(params);
+        let is_attest_key = has_purpose_attest_key(params);
+        if (!has_challenge && !is_attest_key) || !is_app_uid(caller_uid) {
+            return Self { snapshot: None, patch: None };
+        }
         let snapshot = attest_policy::current();
         let mut policy = Self { snapshot, patch: None };
         let (managed_issuer, has_unmanaged) = match explicit_signer {
@@ -100,41 +159,21 @@ impl RequestPolicy {
         };
 
         let master_prop;
-        let master = match policy.snapshot.as_ref() {
+        let master = match policy.snapshot.as_deref() {
             Some(snap) => Some(if snap.is_tricky_enabled() { "1" } else { "0" }),
             None => {
                 master_prop = system_properties::read(PROP_TRICKY_ENABLED).ok().flatten();
                 master_prop.as_deref()
             }
         };
-        let has_challenge = has_attestation_challenge(params);
-        let is_attest_key = has_purpose_attest_key(params);
         if !should_modify_attestation(caller_uid, master, has_unmanaged)
-            || (!has_challenge && !is_attest_key)
-            || !is_target_request(params, caller_uid, has_challenge, policy.snapshot.as_ref())
+            || !is_target_request(params, caller_uid, has_challenge, policy.snapshot.as_deref())
         {
             return policy;
         }
 
-        let canonical_value = match system_properties::read(PROP_BOOT_DIGEST) {
-            Ok(value) => value,
-            Err(e) => {
-                warn!(
-                    "Yasvara: cannot read {} (uid={}): {}; preserving original request and hardware chain",
-                    PROP_BOOT_DIGEST, caller_uid, e
-                );
-                return policy;
-            }
-        };
-        let canonical_boot_digest = match parse_boot_digest(canonical_value.as_deref()) {
-            Ok(digest) => digest,
-            Err(reason) => {
-                warn!(
-                    "Yasvara: {}: {} (uid={}); preserving original request and hardware chain",
-                    PROP_BOOT_DIGEST, reason, caller_uid
-                );
-                return policy;
-            }
+        let Some(canonical_boot_digest) = cached_boot_digest(caller_uid) else {
+            return policy;
         };
         let Some(keybox) = keybox::current() else {
             warn!(
@@ -200,7 +239,7 @@ pub fn prepare_keymint_params(
         if params.iter().any(|kp| kp.tag == Tag::ATTESTATION_ID_MANUFACTURER) {
             let staged_mfg = policy
                 .snapshot
-                .as_ref()
+                .as_deref()
                 .map(|s| s.rkp_manufacturer.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
@@ -218,7 +257,7 @@ pub fn prepare_keymint_params(
         }
         return params.to_vec();
     };
-    if is_builtin_pif_enabled(policy.snapshot.as_ref()) && is_pif_collector_caller(params) {
+    if is_builtin_pif_enabled(policy.snapshot.as_deref()) && is_pif_collector_caller(params) {
         return params
             .iter()
             .filter(|kp| {
@@ -354,7 +393,7 @@ pub fn maybe_patch_generated_key(
         return PatchedCreation { result: creation_result, sw_attest_key: None };
     }
 
-    let inputs = PatchInputs::from_request(params, context, policy.snapshot.as_ref());
+    let inputs = PatchInputs::from_request(params, context, policy.snapshot.as_deref());
     let patch_config = inputs.as_config(&context.canonical_boot_digest);
     let replacement_spki = sw_signer.as_ref().map(|k| k.to_spki_der());
 
@@ -427,8 +466,8 @@ impl PatchInputs {
             None
         };
         let app_patch_override = resolve_patch_override_for_request(params, snapshot);
-        let host_release = system_properties::read("ro.build.version.release").ok().flatten();
-        let host_patch = system_properties::read("ro.build.version.security_patch").ok().flatten();
+        let host_release = cached_host_release();
+        let host_patch = cached_host_patch();
 
         let (os_version, os_patchlevel, long_patch) = if use_pif {
             let (os_ver, pif_patch) = if let Some(snap) = snapshot {
@@ -441,7 +480,7 @@ impl PatchInputs {
                     pif_release,
                     pif_build_id,
                     snap.has_pif_profile(),
-                    host_release.as_deref(),
+                    host_release,
                 );
                 let patch = (!snap.pif_security_patch.is_empty())
                     .then(|| snap.pif_security_patch.clone());
@@ -460,30 +499,27 @@ impl PatchInputs {
                     pif_release.as_deref(),
                     pif_build_id.as_deref(),
                     pif_active,
-                    host_release.as_deref(),
+                    host_release,
                 );
                 (os_ver, pif_prop("security_patch"))
             };
             let active_patch = app_patch_override.or(pif_patch);
             let os_pl = active_patch
                 .as_deref()
-                .or(host_patch.as_deref())
+                .or(host_patch)
                 .and_then(parse_os_patchlevel);
             let long_pl = active_patch.as_deref().and_then(parse_long_patch);
             (os_ver, os_pl, long_pl)
         } else {
             let os_ver = if is_collector {
-                system_properties::read("ro.build.fingerprint")
-                    .ok()
-                    .flatten()
-                    .as_deref()
+                cached_host_fingerprint()
                     .and_then(fingerprint_release)
                     .and_then(parse_version_number)
-                    .or_else(|| host_release.as_deref().and_then(parse_version_number))
+                    .or_else(|| host_release.and_then(parse_version_number))
             } else {
-                host_release.as_deref().and_then(parse_version_number)
+                host_release.and_then(parse_version_number)
             };
-            let active_patch = app_patch_override.as_deref().or(host_patch.as_deref());
+            let active_patch = app_patch_override.as_deref().or(host_patch);
             let os_pl = active_patch.and_then(parse_os_patchlevel);
             let long_pl = active_patch.and_then(parse_long_patch);
             (os_ver, os_pl, long_pl)
