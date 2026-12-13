@@ -623,11 +623,9 @@ impl PatchInputs {
                 (os_ver, pif_prop("security_patch"))
             };
             let active_patch = app_patch_override.or(pif_patch);
-            let os_pl = active_patch
-                .as_deref()
-                .or(host_patch)
-                .and_then(parse_os_patchlevel);
-            let long_pl = active_patch.as_deref().and_then(parse_long_patch);
+            let effective_patch = active_patch.as_deref().or(host_patch);
+            let os_pl = effective_patch.and_then(parse_os_patchlevel);
+            let long_pl = effective_patch.and_then(parse_long_patch);
             (os_ver, os_pl, long_pl)
         } else {
             let os_ver = if is_collector {
