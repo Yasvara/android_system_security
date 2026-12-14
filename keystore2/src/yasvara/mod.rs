@@ -42,7 +42,9 @@ use yasvara_integrity_core::der::{
     DeviceIdOverrides, PatchConfig,
 };
 use yasvara_integrity_core::digest::parse_boot_digest;
-use yasvara_integrity_core::patch_override::resolve_patch_override_for_packages;
+use yasvara_integrity_core::patch_override::{
+    resolve_exact_patch_override_for_packages, resolve_patch_override_for_packages,
+};
 use yasvara_integrity_core::policy::PolicySnapshot;
 use yasvara_integrity_core::version::{
     fingerprint_release, parse_long_patch, parse_os_patchlevel, parse_version_number,
@@ -584,7 +586,11 @@ impl PatchInputs {
         } else {
             None
         };
-        let app_patch_override = resolve_patch_override_for_request(params, snapshot);
+        // When built-in PIF is active for a collector (GMS/Vending/GSF), only an explicit
+        // per-package override may supersede PIF's SECURITY_PATCH; a wildcard "*" override
+        // (intended for banking apps / stock ROM patch masking) must never desync KeyMint's
+        // os_patchlevel from PIF's Build.VERSION.SECURITY_PATCH (which drops STRONG -> BASIC).
+        let app_patch_override = resolve_patch_override_for_request(params, snapshot, !use_pif);
         let host_release = cached_host_release();
         let host_patch = cached_host_patch();
 
@@ -714,13 +720,14 @@ fn is_target_aaid(aaid: &[u8], snapshot: Option<&PolicySnapshot>) -> bool {
     }
 }
 
-/// Resolves per-app (or wildcard `"*"`) security patch override from the cached binary
+/// Resolves per-app (and optionally wildcard `"*"`) security patch override from the cached binary
 /// `policy.bin` snapshot (zero disk I/O / JSON parsing on steady state), falling back to legacy
 /// `patch_override` / `persist.sys.yasvara.trickystore.patch_override` only before `policy.bin`
 /// is published.
 fn resolve_patch_override_for_request(
     params: &[KeyParameter],
     snapshot: Option<&PolicySnapshot>,
+    allow_global: bool,
 ) -> Option<String> {
     if let Some(snap) = snapshot {
         let mut pkgs: Vec<String> = Vec::new();
@@ -733,7 +740,12 @@ fn resolve_patch_override_for_request(
             });
         }
         let refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
-        return snap.resolve_patch_override(&refs).map(str::to_owned);
+        let matched = if allow_global {
+            snap.resolve_patch_override(&refs)
+        } else {
+            snap.resolve_exact_patch_override(&refs)
+        };
+        return matched.map(str::to_owned);
     }
     if let Some(aaid) = aaid_blob(params) {
         if let Ok(raw_json) =
@@ -747,10 +759,18 @@ fn resolve_patch_override_for_request(
                 false
             });
             let refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
-            if let Some(matched) = resolve_patch_override_for_packages(&raw_json, &refs) {
-                return Some(matched);
+            let matched = if allow_global {
+                resolve_patch_override_for_packages(&raw_json, &refs)
+            } else {
+                resolve_exact_patch_override_for_packages(&raw_json, &refs)
+            };
+            if matched.is_some() {
+                return matched;
             }
         }
+    }
+    if !allow_global {
+        return None;
     }
     system_properties::read(PROP_PATCH_OVERRIDE)
         .ok()
