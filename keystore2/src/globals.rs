@@ -197,6 +197,16 @@ static GC: LazyLock<Arc<Gc>> = LazyLock::new(|| {
     }))
 });
 
+/// Whether opt-in hardware StrongBox (SN220T) is enabled for this boot.
+/// Default is false (zero overhead; TEE Keymaster + RKP stays active).
+pub fn strongbox_enabled() -> bool {
+    rustutils::android::system_properties::read("persist.sys.yasvara.strongbox")
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some("1")
+}
+
 /// Determine the service name for a KeyMint device of the given security level
 /// gotten by binder service from the device and determining what services
 /// are available.
@@ -213,7 +223,9 @@ fn keymint_service_name(security_level: &SecurityLevel) -> Result<Option<String>
             }
         }
         SecurityLevel::STRONGBOX => {
-            if keymint_instances.iter().any(|instance| *instance == "strongbox") {
+            if strongbox_enabled()
+                && keymint_instances.iter().any(|instance| *instance == "strongbox")
+            {
                 Some(format!("{keymint_descriptor}/strongbox"))
             } else {
                 None
@@ -248,6 +260,13 @@ fn connect_keymint(
         let retry_count = if *security_level == SecurityLevel::TRUSTED_ENVIRONMENT { 6 } else { 1 };
         let km: Strong<dyn IKeyMintDevice> =
             map_binder_status_code(retry_get_interface(&service_name, retry_count))
+                .map_err(|e| {
+                    if *security_level == SecurityLevel::STRONGBOX {
+                        Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE)
+                    } else {
+                        e
+                    }
+                })
                 .context(ks_err!("Trying to connect to genuine KeyMint service."))?;
         // Map the HAL version code for KeyMint to be <AIDL version> * 100, so
         // - V1 is 100
@@ -442,7 +461,7 @@ pub fn get_remotely_provisioned_component_name(security_level: &SecurityLevel) -
         }
         SecurityLevel::STRONGBOX => {
             let instance = format!("{remote_prov_descriptor}/strongbox");
-            if is_declared(&instance)? {
+            if strongbox_enabled() && is_declared(&instance)? {
                 Some(instance)
             } else {
                 None

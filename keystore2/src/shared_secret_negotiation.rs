@@ -143,6 +143,7 @@ fn list_participants() -> Result<Vec<SharedSecretParticipant>> {
             get_declared_instances(<BpSharedSecret as ISharedSecret>::get_descriptor())
                 .unwrap()
                 .into_iter()
+                .filter(|name| name != "strongbox" || crate::globals::strongbox_enabled())
                 .map(SharedSecretParticipant::Aidl)
                 .collect::<Vec<_>>()
                 .into_iter()

@@ -59,6 +59,8 @@ use log::error;
 pub struct KeystoreService {
     i_sec_level_by_uuid: HashMap<Uuid, Strong<dyn IKeystoreSecurityLevel>>,
     uuid_by_sec_level: HashMap<SecurityLevel, Uuid>,
+    id_rotation_state: Option<IdRotationState>,
+    lazy_strongbox: std::sync::Mutex<Option<(Uuid, Strong<dyn IKeystoreSecurityLevel>)>>,
 }
 
 impl KeystoreService {
@@ -82,7 +84,12 @@ impl KeystoreService {
         result.i_sec_level_by_uuid.insert(uuid, dev);
         result.uuid_by_sec_level.insert(SecurityLevel::TRUSTED_ENVIRONMENT, uuid);
 
+        result.id_rotation_state = Some(id_rotation_state.clone());
+
         // Strongbox is optional, so we ignore errors and turn the result into an Option.
+        // Note: on Yasvara opt-in StrongBox, keystore2 starts in early_hal before
+        // load_persist_props loads persist.sys.yasvara.strongbox=1; lazy_strongbox
+        // binds StrongBox on first use once the property & HAL are ready.
         if let Ok((dev, uuid)) =
             KeystoreSecurityLevel::new_native_binder(SecurityLevel::STRONGBOX, id_rotation_state)
         {
@@ -103,17 +110,47 @@ impl KeystoreService {
         ))
     }
 
+    fn ensure_lazy_strongbox(&self) -> Option<(Uuid, Strong<dyn IKeystoreSecurityLevel>)> {
+        if !crate::globals::strongbox_enabled() {
+            return None;
+        }
+        let mut guard = self.lazy_strongbox.lock().unwrap();
+        if let Some((uuid, dev)) = guard.as_ref() {
+            return Some((*uuid, dev.clone()));
+        }
+        let id_rot = self.id_rotation_state.clone()?;
+        match KeystoreSecurityLevel::new_native_binder(SecurityLevel::STRONGBOX, id_rot) {
+            Ok((dev, uuid)) => {
+                *guard = Some((uuid, dev.clone()));
+                drop(guard);
+                crate::shared_secret_negotiation::perform_shared_secret_negotiation();
+                Some((uuid, dev))
+            }
+            Err(_) => None,
+        }
+    }
+
     fn uuid_to_sec_level(&self, uuid: &Uuid) -> SecurityLevel {
-        self.uuid_by_sec_level
-            .iter()
-            .find(|(_, v)| **v == *uuid)
-            .map(|(s, _)| *s)
-            .unwrap_or(SecurityLevel::SOFTWARE)
+        if let Some(s) = self.uuid_by_sec_level.iter().find(|(_, v)| **v == *uuid).map(|(s, _)| *s) {
+            return s;
+        }
+        if let Some((sb_uuid, _)) = self.ensure_lazy_strongbox() {
+            if sb_uuid == *uuid {
+                return SecurityLevel::STRONGBOX;
+            }
+        }
+        SecurityLevel::SOFTWARE
     }
 
     fn get_i_sec_level_by_uuid(&self, uuid: &Uuid) -> Result<Strong<dyn IKeystoreSecurityLevel>> {
         if let Some(dev) = self.i_sec_level_by_uuid.get(uuid) {
             Ok(dev.clone())
+        } else if let Some((sb_uuid, dev)) = self.ensure_lazy_strongbox() {
+            if sb_uuid == *uuid {
+                Ok(dev)
+            } else {
+                Err(error::Error::sys()).context(ks_err!("KeyMint instance for key not found."))
+            }
         } else {
             Err(error::Error::sys()).context(ks_err!("KeyMint instance for key not found."))
         }
@@ -129,6 +166,13 @@ impl KeystoreService {
             .and_then(|uuid| self.i_sec_level_by_uuid.get(uuid))
         {
             Ok(dev.clone())
+        } else if sec_level == SecurityLevel::STRONGBOX {
+            if let Some((_, dev)) = self.ensure_lazy_strongbox() {
+                Ok(dev)
+            } else {
+                Err(error::Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE))
+                    .context(ks_err!("No such security level."))
+            }
         } else {
             Err(error::Error::Km(ErrorCode::HARDWARE_TYPE_UNAVAILABLE))
                 .context(ks_err!("No such security level."))

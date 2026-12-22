@@ -66,14 +66,14 @@ cc_defaults {
     ],
 }
 
-cc_binary {
+rust_binary {
     name: "credstore",
-    defaults: [
-        "credstore_defaults",
-    ],
-    srcs: [
-        "main.cpp",
-    ],
+    defaults: ["yasvara_hw_rust_defaults"],
+    prefer_rlib: true,
+    crate_name: "credstore",
+    edition: "2021",
+    srcs: ["rust/src/main.rs"],
+    shared_libs: ["libbinder_ndk"],
     init_rc: ["credstore.rc"],
 }
 
